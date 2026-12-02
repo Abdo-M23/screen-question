@@ -15,7 +15,7 @@ param(
     [ValidateRange(10,240)] [int] $ResultTimeoutSeconds = 60
 )
 
-$script:LensVersion = '1.1.0'
+$script:LensVersion = '1.1.1'
 $ErrorActionPreference = 'Stop'
 if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') { throw 'Start this script with powershell.exe -STA -File.' }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
@@ -164,20 +164,33 @@ function Find-NamedControl($parent, [string[]]$names) {
     }
 }
 
+function ConvertTo-FirefoxUrl([string]$value) {
+    $value = $value.Trim()
+    if (!$value) { return }
+    # Firefox sometimes exposes the search words in the address bar instead of a URL.
+    if ($value -notmatch '^[a-z][a-z0-9+.-]*://') {
+        if ($value -notmatch '^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?(?:[/#?]|$)') { return }
+        $value = 'https://' + $value
+    }
+    $url = $null
+    if ([Uri]::TryCreate($value,[UriKind]::Absolute,[ref]$url) -and $url.Scheme -eq 'https' -and !$url.UserInfo) { return $url }
+}
+
 function Get-FirefoxPage($root) {
+    $doc = $root.FindAll($descendants, $documentCondition) | Where-Object { !$_.Current.IsOffscreen } | Select-Object -First 1
+    if (!$doc) { $script:pageStatus = 'Windows could not read the active tab document.'; return }
     $address = $root.FindFirst($descendants, $addressCondition)
-    if (!$address) {
+    if (!$address -or $address.Current.IsOffscreen) {
         $address = $root.FindAll($descendants, $editCondition) | Where-Object {
             $_.Current.Name -match '^Address and Search Bar$|^Search with .+ or enter address$|^Search or enter address$' -and !$_.Current.IsOffscreen
         } | Select-Object -First 1
     }
-    $value = if ($address) { [string]$address.GetCurrentPropertyValue($valueProperty) }
-    $doc = $root.FindAll($descendants, $documentCondition) | Where-Object { !$_.Current.IsOffscreen } | Select-Object -First 1
-    if (!$value -and $doc) { $value = [string]$doc.GetCurrentPropertyValue($valueProperty) }
-    if (!$value -or !$doc) { return }
-    if ($value -notmatch '^[a-z]+://') { $value = 'https://' + $value }
-    $url = $null
-    if (![uri]::TryCreate($value,[UriKind]::Absolute,[ref]$url) -or $url.Scheme -ne 'https') { return }
+    $docUrl = ConvertTo-FirefoxUrl ([string]$doc.GetCurrentPropertyValue($valueProperty))
+    $addressUrl = if ($address) { ConvertTo-FirefoxUrl ([string]$address.GetCurrentPropertyValue($valueProperty)) }
+    $url = $addressUrl
+    if (!$url -or ($docUrl -and $url.AbsolutePath -eq '/' -and !$url.Query -and $url.Host -eq $docUrl.Host)) { $url = $docUrl }
+    if (!$url) { $script:pageStatus = 'Firefox exposed the tab, but neither the address bar nor the document supplied a readable HTTPS URL.'; return }
+    $script:pageStatus = "Firefox reported $($url.Host)$($url.AbsolutePath)."
     [pscustomobject]@{ Url = $url; Document = $doc }
 }
 
@@ -185,16 +198,21 @@ function Get-GoogleStage([uri]$url) {
     if ($url.DnsSafeHost -notin 'google.com','www.google.com','lens.google.com','consent.google.com','sorry.google.com','ipv4.google.com','ipv6.google.com') { return 'Other' }
     if ($url.AbsolutePath -match '^/sorry(?:/|$)' -or $url.DnsSafeHost -match '^(consent|sorry)\.') { return 'Manual' }
     if ($url.DnsSafeHost -eq 'lens.google.com' -or $url.Query -match '[?&](lns_[^=&]+|vsrid|gsessionid)=|[?&]source=lns(?:\.|&|$)|[?&]udm=(24|26)(&|$)') { return 'Lens' }
-    if ($url.AbsolutePath -eq '/search' -and $url.Query -match '[?&]q=search(?:\+|%20)image(?:&|$)') { return 'Start' }
+    if ($url.AbsolutePath.TrimEnd('/') -eq '/search' -and $url.Query -match '(?:[?&])q=([^&]*)') {
+        $query = [Net.WebUtility]::UrlDecode($Matches[1]).Trim()
+        if ($query -match '^(?:search\s+image|image\s+search)$') { return 'Start' }
+    }
     return 'Other'
 }
 
 function Wait-ForFirefox {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $lastHandle = [IntPtr]::Zero
+    $script:pageStatus = 'The tab information was still loading.'
     $sawFirefox = $false
+    $tabDeadline = 5
     $isFirefox = $false
-    while ($timer.Elapsed.TotalSeconds -lt 5) {
+    while ($timer.Elapsed.TotalSeconds -lt $tabDeadline) {
         $handle = [ScreenQuestion.HotkeyNative]::GetForegroundWindow()
         if ($handle -ne [IntPtr]::Zero -and $handle -ne $lastHandle) {
             $lastHandle = $handle
@@ -202,16 +220,24 @@ function Wait-ForFirefox {
             $isFirefox = $proc -and $proc.ProcessName -eq 'firefox'
         }
         if ($handle -ne [IntPtr]::Zero -and $isFirefox) {
+            if (!$sawFirefox) { $tabDeadline = [Math]::Max(5.0, $timer.Elapsed.TotalSeconds + 6.0) }
             $sawFirefox = $true
             $root = $uia::FromHandle($handle)
-            $page = Get-FirefoxPage $root
-            if ($page -and (Get-GoogleStage $page.Url) -eq 'Start' -and [ScreenQuestion.HotkeyNative]::GetForegroundWindow() -eq $handle) {
+            try { $page = Get-FirefoxPage $root } catch [Windows.Automation.ElementNotAvailableException] {
+                $page = $null
+                $script:pageStatus = 'Firefox was switching tabs or refreshing the tab information.'
+            }
+            $stage = if ($page) { Get-GoogleStage $page.Url }
+            if ($stage -eq 'Lens') { $script:pageStatus = 'The tab is still showing Lens results. Go back to the search image page before capturing the next question.' }
+            elseif ($stage -eq 'Manual') { $script:pageStatus = 'The selected tab is showing a Google consent or verification page.' }
+            elseif ($stage -eq 'Other') { $script:pageStatus += ' The expected search query was not recognized.' }
+            if ($stage -eq 'Start' -and [ScreenQuestion.HotkeyNative]::GetForegroundWindow() -eq $handle) {
                 return [pscustomobject]@{ Handle = $handle; Root = $root; Page = $page }
             }
         }
         Start-Sleep -Milliseconds 100
     }
-    if ($sawFirefox) { throw 'Firefox was focused, but Windows could not identify the prepared Google search image page. Check the selected tab.' }
+    if ($sawFirefox) { throw "Firefox was focused. $script:pageStatus" }
     throw 'The five-second switch window expired. Return to the question and try the hotkey again.'
 }
 
