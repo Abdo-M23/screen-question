@@ -2,8 +2,8 @@
 <#
 Run in Windows PowerShell on an unlocked Windows 10 desktop.
 Open the Google 'search image' results yourself in a private Firefox window.
-Ctrl+Alt+F9 copies the active monitor to the clipboard. Switch to the prepared page
-within five seconds. Keep Firefox focused until the result popup appears.
+Ctrl+Alt+F9 captures the active monitor. When ready, switch to the Google page or
+previous Lens result and press Ctrl+Shift+F9. Keep Firefox focused until the popup appears.
 Ctrl+Alt+F10 exits while waiting for a hotkey. Dismiss any popup first.
 Requires Windows PowerShell 5.1 in STA mode. Uses Windows UI Automation.
 Hotkey and monitor capture adapted from Abdo-M23/screen-question.
@@ -15,7 +15,7 @@ param(
     [ValidateRange(10,240)] [int] $ResultTimeoutSeconds = 60
 )
 
-$script:LensVersion = '1.1.1'
+$script:LensVersion = '1.2.0'
 $ErrorActionPreference = 'Stop'
 if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') { throw 'Start this script with powershell.exe -STA -File.' }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
@@ -80,8 +80,12 @@ namespace ScreenQuestion {
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern int MessageBox(IntPtr owner, string text, string title, uint flags);
 
+        [DllImport("user32.dll")]
+        public static extern short GetAsyncKeyState(int key);
+
         public static void Register(int id, uint key, string shortcut) {
-            if (!RegisterHotKey(IntPtr.Zero, id, CtrlAltNoRepeat, key)) {
+            uint modifiers = id == 3 ? 0x4006u : CtrlAltNoRepeat; // Ctrl+Shift or Ctrl+Alt
+            if (!RegisterHotKey(IntPtr.Zero, id, modifiers, key)) {
                 int error = Marshal.GetLastWin32Error();
                 throw new Win32Exception(error, "Could not register " + shortcut + ". " +
                                                 new Win32Exception(error).Message);
@@ -205,40 +209,23 @@ function Get-GoogleStage([uri]$url) {
     return 'Other'
 }
 
-function Wait-ForFirefox {
-    $timer = [Diagnostics.Stopwatch]::StartNew()
-    $lastHandle = [IntPtr]::Zero
-    $script:pageStatus = 'The tab information was still loading.'
-    $sawFirefox = $false
-    $tabDeadline = 5
-    $isFirefox = $false
-    while ($timer.Elapsed.TotalSeconds -lt $tabDeadline) {
-        $handle = [ScreenQuestion.HotkeyNative]::GetForegroundWindow()
-        if ($handle -ne [IntPtr]::Zero -and $handle -ne $lastHandle) {
-            $lastHandle = $handle
-            $proc = Get-Process -Id ([ScreenQuestion.HotkeyNative]::WindowProcess($handle)) -ErrorAction SilentlyContinue
-            $isFirefox = $proc -and $proc.ProcessName -eq 'firefox'
+function Get-UploadTarget {
+    $handle = [ScreenQuestion.HotkeyNative]::GetForegroundWindow()
+    $proc = Get-Process -Id ([ScreenQuestion.HotkeyNative]::WindowProcess($handle)) -ErrorAction SilentlyContinue
+    if (!$proc -or $proc.ProcessName -ne 'firefox') { throw 'Focus the private Firefox tab and press Ctrl+Shift+F9 again. Your capture is saved.' }
+    $root = $uia::FromHandle($handle)
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if ([ScreenQuestion.HotkeyNative]::GetForegroundWindow() -ne $handle) { throw 'Firefox lost focus. Focus it and press Ctrl+Shift+F9 again.' }
+        try { $page = Get-FirefoxPage $root } catch [Windows.Automation.ElementNotAvailableException] { $page = $null }
+        $stage = if ($page) { Get-GoogleStage $page.Url }
+        if ($stage -in 'Start','Lens') {
+            return [pscustomobject]@{ Handle=$handle; Root=$root; Page=$page; Stage=$stage }
         }
-        if ($handle -ne [IntPtr]::Zero -and $isFirefox) {
-            if (!$sawFirefox) { $tabDeadline = [Math]::Max(5.0, $timer.Elapsed.TotalSeconds + 6.0) }
-            $sawFirefox = $true
-            $root = $uia::FromHandle($handle)
-            try { $page = Get-FirefoxPage $root } catch [Windows.Automation.ElementNotAvailableException] {
-                $page = $null
-                $script:pageStatus = 'Firefox was switching tabs or refreshing the tab information.'
-            }
-            $stage = if ($page) { Get-GoogleStage $page.Url }
-            if ($stage -eq 'Lens') { $script:pageStatus = 'The tab is still showing Lens results. Go back to the search image page before capturing the next question.' }
-            elseif ($stage -eq 'Manual') { $script:pageStatus = 'The selected tab is showing a Google consent or verification page.' }
-            elseif ($stage -eq 'Other') { $script:pageStatus += ' The expected search query was not recognized.' }
-            if ($stage -eq 'Start' -and [ScreenQuestion.HotkeyNative]::GetForegroundWindow() -eq $handle) {
-                return [pscustomobject]@{ Handle = $handle; Root = $root; Page = $page }
-            }
-        }
-        Start-Sleep -Milliseconds 100
-    }
-    if ($sawFirefox) { throw "Firefox was focused. $script:pageStatus" }
-    throw 'The five-second switch window expired. Return to the question and try the hotkey again.'
+        if ($stage -eq 'Manual') { throw 'Complete the Google prompt, then press Ctrl+Shift+F9 again.' }
+        Start-Sleep -Milliseconds 200
+    } while ($watch.Elapsed.TotalSeconds -lt 4)
+    throw "Select the prepared Google page or the last Lens result, then press Ctrl+Shift+F9 again. $script:pageStatus"
 }
 
 function Assert-Focus($target) {
@@ -246,7 +233,7 @@ function Assert-Focus($target) {
 }
 
 function Open-LensCamera($target) {
-    $camera = Find-NamedControl $target.Page.Document @('Search by image','Search with Google Lens')
+    $camera = Find-NamedControl $target.Page.Document @('Search by image','Search with Google Lens','Search with an image','Search using an image','Upload an image')
     if (!$camera) { throw 'Windows could not find the Search by image camera button on this page.' }
     Assert-Focus $target
     if ($camera.Current.IsKeyboardFocusable) { $camera.SetFocus() }
@@ -266,8 +253,8 @@ function Send-CapturedImage($target, $clipboardVersion) {
     while ($wait.Elapsed.TotalSeconds -lt 12) {
         Assert-Focus $target
         $page = Get-FirefoxPage $target.Root
-        if ($page -and (Get-GoogleStage $page.Url) -eq 'Manual') { throw 'Google requested verification before upload. Complete it in Firefox and try again from the question.' }
-        if ($page -and (Get-GoogleStage $page.Url) -eq 'Start') {
+        if ($page -and (Get-GoogleStage $page.Url) -eq 'Manual') { throw 'Google requested verification before upload. Complete it in Firefox, then press Ctrl+Shift+F9 again.' }
+        if ($page -and (Get-GoogleStage $page.Url) -in 'Start','Lens') {
             $hint = Find-NamedControl $page.Document @('Paste image link','Search any image with Google Lens','Drag an image here or upload a file','Drag an image here','Search any image with Lens')
             if (!$hint) {
                 $dialog = $page.Document.FindFirst($descendants, $script:paneCondition)
@@ -277,6 +264,7 @@ function Send-CapturedImage($target, $clipboardVersion) {
                 # The image goes only to the open Lens panel, while Firefox has focus.
                 Assert-Focus $target
                 if ([ScreenQuestion.HotkeyNative]::GetClipboardSequenceNumber() -ne $clipboardVersion) { throw 'The clipboard changed before upload. Capture the question again.' }
+                $script:pasteAttempted = $true
                 [Windows.Forms.SendKeys]::SendWait('^v')
                 Write-Host 'Pasted the screenshot into Lens. Waiting for the AI Overview.'
                 return
@@ -309,6 +297,20 @@ function Get-OverviewBody([string]$text, [switch]$RequireEnd) {
     }
     if ($RequireEnd -and !$ended) { return '' }
     return ($body -join [Environment]::NewLine).Trim()
+}
+
+function Get-OpeningParagraph([string]$body) {
+    # Firefox normally separates paragraphs with a blank line. Some layouts use one newline.
+    $blocks = @($body.Trim() -split '(?:\r?\n)[ \t]*(?:\r?\n)',2)
+    $block = $blocks[0]
+    $lines = [Collections.Generic.List[string]]::new()
+    foreach ($raw in ($block -split '\r\n|\n|\r')) {
+        $line = $raw.Trim()
+        if (!$line) { continue }
+        $lines.Add($line)
+        if ($lines.Count -ge 4 -or ($blocks.Count -eq 1 -and $line -match '[.!?]["'')\]]?$')) { break }
+    }
+    return ($lines -join ' ')
 }
 
 function Get-OverviewProgress($doc) {
@@ -357,6 +359,30 @@ function Get-VisibleOverviewImage($target, $doc) {
             $width = [int][Math]::Floor($rect.Right) - $left
             $height = [int][Math]::Floor($bottom.Top) - $y
             if ($width -lt 40 -or $height -lt 12) { return }
+            # Restrict the image fallback to the opening paragraph or approximately four rows.
+            $rows = @($box.FindAll($descendants, $script:textNode) | ForEach-Object {
+                $r = $_.Current.BoundingRectangle
+                if (!$r.IsEmpty -and $r.Top -ge $y -and $r.Top -lt $bottom.Top -and $r.Height -ge 6 -and $r.Height -lt 64) { $r }
+            } | Sort-Object Top)
+            if ($rows.Count) {
+                $y = [int][Math]::Floor($rows[0].Top)
+                $rowTop = $rows[0].Top
+                $lineHeight = $rows[0].Height
+                $end = $rows[0].Bottom
+                $count = 1
+                foreach ($r in $rows) {
+                    if ($r.Top -gt ($rowTop + 0.5 * $lineHeight)) {
+                        if ($count -ge 4 -or $r.Top -gt ($end + 0.65 * $lineHeight)) { break }
+                        $count++
+                        $rowTop = $r.Top
+                    }
+                    $end = [Math]::Max($end,$r.Bottom)
+                }
+                $height = [int][Math]::Ceiling($end) - $y
+            } else {
+                $height = [Math]::Min($height,[int][Math]::Ceiling(5 * $top.Height))
+            }
+            if ($height -lt 8) { return }
             $region = [Drawing.Rectangle]::new($left,$y,$width,$height)
             $screen = [Windows.Forms.Screen]::FromHandle($target.Handle).Bounds
             if (!$screen.Contains($region) -or !$doc.Current.BoundingRectangle.Contains([Windows.Rect]::new($left,$y,$width,$height))) { return }
@@ -419,7 +445,7 @@ function Copy-RenderedOverview($target, $page, [uint32]$clipboardVersion) {
                     $plain = [string]$export.GetData([Windows.Forms.DataFormats]::UnicodeText)
                     if ($plain -match '(?im)^\s*AI Overview\s*$') {
                         $copiedVersion = [ScreenQuestion.HotkeyNative]::GetClipboardSequenceNumber()
-                        $answer = Get-OverviewBody $plain -RequireEnd
+                        $answer = Get-OpeningParagraph (Get-OverviewBody $plain -RequireEnd)
                         if ($answer -and !$answer.Contains([char]0xfffc) -and $answer -notmatch '(?i)\bis\s*[.!](?:\s|$)|\b(?:result|value) of\s+is\b') { return $answer }
                         throw 'Firefox copied the page, but the overview was incomplete or contained an unreadable embedded object. The result remains open.'
                     }
@@ -437,7 +463,7 @@ function Copy-RenderedOverview($target, $page, [uint32]$clipboardVersion) {
     }
 }
 
-function Wait-ForOverview($target, $clipboardVersion) {
+function Wait-ForOverview($target, $clipboardVersion, $previous) {
     $wait = [Diagnostics.Stopwatch]::StartNew()
     $stable = [Diagnostics.Stopwatch]::StartNew()
     $last = ''
@@ -462,6 +488,20 @@ function Wait-ForOverview($target, $clipboardVersion) {
             if ($stage -eq 'Lens') {
                 $sawLens = $true
                 $answer = Get-OverviewProgress $page.Document
+                if ($previous -and $answer) {
+                    # A URL can change before the old answer card disappears. Require fresh content
+                    # or both a different Lens URL and a different document for identical answers.
+                    if ($answer -ceq $previous.Text) {
+                        $sameDocument = $true
+                        if ($page.Url -ne $previous.Url) {
+                            try { $sameDocument = [Windows.Automation.Automation]::Compare($page.Document,$previous.Document) }
+                            catch [Windows.Automation.ElementNotAvailableException] { $sameDocument = $false }
+                        }
+                        if ($sameDocument) { $answer = '' }
+                    } elseif (!$previous.Text -and $page.Url -eq $previous.Url) {
+                        $answer = ''
+                    }
+                }
             }
             if ($answer -and $answer -ceq $last -and $stable.Elapsed.TotalSeconds -ge 4) {
                 $card = $null
@@ -484,6 +524,7 @@ function Wait-ForOverview($target, $clipboardVersion) {
         }
         Start-Sleep -Milliseconds 550
     }
+    if ($previous -and $sawLens -and !$last) { throw 'Could not confirm a fresh AI Overview for the new screenshot. Check the open Lens result.' }
     if (!$sawLens) { throw 'Windows did not identify a Lens results URL after paste. Check what Firefox displayed.' }
     throw 'The Lens results opened, but Windows could not read an AI Overview. The results are still open in Firefox.'
 }
@@ -494,37 +535,66 @@ $textCondition = [Windows.Automation.OrCondition]::new($textNode, $overviewName)
 $paneCondition = [Windows.Automation.PropertyCondition]::new($uia::ControlTypeProperty,[Windows.Automation.ControlType]::Window)
 $captureRegistered = $false
 $stopRegistered = $false
+$continueRegistered = $false
+$pending = $null
 try {
     $key = [uint32]([Windows.Forms.Keys]$CaptureKey)
     [ScreenQuestion.HotkeyNative]::Register(1, $key, "Ctrl+Alt+$CaptureKey")
     $captureRegistered = $true
     [ScreenQuestion.HotkeyNative]::Register(2, 0x79, 'Ctrl+Alt+F10')
     $stopRegistered = $true
-    Write-Host "Ready v$script:LensVersion. Ctrl+Alt+$CaptureKey copies the question. Switch to the prepared private Firefox page within 5 seconds. Ctrl+Alt+F10 stops."
+    [ScreenQuestion.HotkeyNative]::Register(3, 0x78, 'Ctrl+Shift+F9')
+    $continueRegistered = $true
+    Write-Host "Ready v$script:LensVersion. Ctrl+Alt+$CaptureKey captures. Ctrl+Shift+F9 uploads in Firefox. Ctrl+Alt+F10 stops."
     $stop = $false
     while (!$stop) {
         $eventId = [ScreenQuestion.HotkeyNative]::TakeHotkey()
         if ($eventId -eq 2) { break }
-        if ($eventId -ne 1) { Start-Sleep -Milliseconds 75; continue }
+        if ($eventId -eq 0) { Start-Sleep -Milliseconds 75; continue }
         try {
-            Copy-ActiveMonitorImage
+            if ($eventId -eq 1) {
+                Copy-ActiveMonitorImage
+                $image = [Windows.Forms.Clipboard]::GetImage()
+                if (!$image) { throw 'Windows could not retain the new screenshot. Try capture again.' }
+                if ($pending) { $pending.Dispose() }
+                $pending = $image
+                [System.Media.SystemSounds]::Asterisk.Play()
+                Write-Host 'Question captured. Press Ctrl+Shift+F9 in Firefox whenever ready.'
+                continue
+            }
+            if ($eventId -ne 3) { continue }
+            if (!$pending) { Write-Host "Capture a question first with Ctrl+Alt+$CaptureKey."; continue }
+            $script:pasteAttempted = $false
+            $target = Get-UploadTarget
+            while (([ScreenQuestion.HotkeyNative]::GetAsyncKeyState(0x10) -lt 0) -or ([ScreenQuestion.HotkeyNative]::GetAsyncKeyState(0x11) -lt 0)) {
+                Start-Sleep -Milliseconds 40
+            }
+            Assert-Focus $target
+            $previous = if ($target.Stage -eq 'Lens') {
+                [pscustomobject]@{ Url=$target.Page.Url; Document=$target.Page.Document; Text=(Get-OverviewProgress $target.Page.Document) }
+            }
+            [Windows.Forms.Clipboard]::SetImage($pending)
             $clipboardVersion = [ScreenQuestion.HotkeyNative]::GetClipboardSequenceNumber()
-            [System.Media.SystemSounds]::Asterisk.Play()
-            Write-Host 'Screenshot copied. Switch to Firefox now.'
-            $target = Wait-ForFirefox
-            Send-CapturedImage $target $clipboardVersion
-            $answer = Wait-ForOverview $target $clipboardVersion
-            if ($answer) { [ScreenQuestion.HotkeyNative]::ShowResult($answer,'Google Lens - AI Overview',$false) }
+            try {
+                Send-CapturedImage $target $clipboardVersion
+                $answer = Wait-ForOverview $target $clipboardVersion $previous
+                if ($answer) { [ScreenQuestion.HotkeyNative]::ShowResult($answer,'Google Lens - AI Overview',$false) }
+            } finally {
+                if ($script:pasteAttempted) { $pending.Dispose(); $pending = $null }
+            }
         } catch {
             $message = $_.Exception.Message
             Write-Warning $message
             [ScreenQuestion.HotkeyNative]::ShowResult($message,'Google Lens',$true)
         }
+        # Ignore shortcuts queued during an upload, except for a stop request.
         while (($queued = [ScreenQuestion.HotkeyNative]::TakeHotkey()) -ne 0) {
             if ($queued -eq 2) { $stop = $true }
         }
     }
 } finally {
+    if ($pending) { $pending.Dispose() }
+    if ($continueRegistered) { [ScreenQuestion.HotkeyNative]::Release(3) }
     if ($stopRegistered) { [ScreenQuestion.HotkeyNative]::Release(2) }
     if ($captureRegistered) { [ScreenQuestion.HotkeyNative]::Release(1) }
 }
