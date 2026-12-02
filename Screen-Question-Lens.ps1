@@ -3,7 +3,7 @@
 Run in Windows PowerShell on an unlocked Windows 10 desktop.
 Open the Google 'search image' results yourself in a private Firefox window.
 Ctrl+Alt+F9 copies the active monitor to the clipboard. Switch to the prepared page
-within five seconds. Keep Firefox focused until the Lens upload starts.
+within five seconds. Keep Firefox focused until the result popup appears.
 Ctrl+Alt+F10 exits while waiting for a hotkey. Dismiss any popup first.
 Requires Windows PowerShell 5.1 in STA mode. Uses Windows UI Automation.
 Hotkey and monitor capture adapted from Abdo-M23/screen-question.
@@ -15,6 +15,7 @@ param(
     [ValidateRange(10,240)] [int] $ResultTimeoutSeconds = 60
 )
 
+$script:LensVersion = '1.1.0'
 $ErrorActionPreference = 'Stop'
 if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') { throw 'Start this script with powershell.exe -STA -File.' }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
@@ -215,7 +216,7 @@ function Wait-ForFirefox {
 }
 
 function Assert-Focus($target) {
-    if ([ScreenQuestion.HotkeyNative]::GetForegroundWindow() -ne $target.Handle) { throw 'Firefox lost focus before upload. The search was canceled.' }
+    if ([ScreenQuestion.HotkeyNative]::GetForegroundWindow() -ne $target.Handle) { throw 'Firefox lost focus. Keep the Lens results window in front until the popup appears.' }
 }
 
 function Open-LensCamera($target) {
@@ -260,20 +261,31 @@ function Send-CapturedImage($target, $clipboardVersion) {
     throw 'The camera was activated, but Windows could not identify the Lens paste panel. The screenshot is still on your clipboard.'
 }
 
-function Get-OverviewBody([string]$text) {
-    $lines = @($text -split '[\r\n]+' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+function Get-OverviewBody([string]$text, [switch]$RequireEnd) {
     $started = $false
-    $body = foreach ($line in $lines) {
+    $ended = $false
+    $body = [Collections.Generic.List[string]]::new()
+    foreach ($rawLine in ($text -split '\r\n|\r|\n')) {
+        $line = $rawLine.Trim()
         if ($line -eq 'AI Overview') { $started = $true; continue }
         if (!$started) { continue }
-        if ($line -match '^(Visual matches|People also ask|Search results|Related searches|AI Mode|Explore more|Sources|AI (?:responses|overviews) may include mistakes)\b') { break }
-        if ($line -match '^(Show (more|less)|Listen|Share|Copy|Feedback|Learn more|Generate|Loading|Generating(?: an AI Overview)?|Thinking|\+?\d+)[.\s\u2026]*$') { continue }
-        $line
+        if ($line -match '^(?:AI can make mistakes\b|AI (?:responses|overviews) may include mistakes\b)' -or
+            $line -match '^(?:Visual matches|People also ask|Search results|Related searches|Exact matches|AI Mode|Explore more|Sources)$') {
+            $ended = $true
+            break
+        }
+        if ($line -match '^(?:Share|Copy|Feedback|Good response|Bad response)$') {
+            if ($body.Count -gt 0) { $ended = $true; break }
+            continue
+        }
+        if ($line -match '^(?:Show (?:more|less)|Listen|Learn more|Generate|Loading|Generating(?: an AI Overview)?|Thinking)[.\s\u2026]*$') { continue }
+        if ($line -or ($body.Count -gt 0 -and $body[$body.Count-1])) { $body.Add($line) }
     }
+    if ($RequireEnd -and !$ended) { return '' }
     return ($body -join [Environment]::NewLine).Trim()
 }
 
-function Read-AccessibleOverview($doc) {
+function Get-OverviewProgress($doc) {
     $headingCondition = [Windows.Automation.PropertyCondition]::new($uia::NameProperty, 'AI Overview')
     $heading = $doc.FindFirst($descendants, $headingCondition)
     if (!$heading) { return '' }
@@ -287,7 +299,7 @@ function Read-AccessibleOverview($doc) {
             $answer = Get-OverviewBody ($pattern.DocumentRange.GetText(12000))
             if ($answer) { return $answer }
         }
-        # Firefox can expose the heading and paragraphs as separate text nodes.
+        # These fragments detect changes. Only Firefox's rendered copy goes in the popup.
         $leaves = $box.FindAll($descendants, $script:textCondition)
         $names = foreach ($leaf in $leaves) { $leaf.Current.Name }
         $answer = Get-OverviewBody ($names -join [Environment]::NewLine)
@@ -296,7 +308,110 @@ function Read-AccessibleOverview($doc) {
     return ''
 }
 
-function Wait-ForOverview($target) {
+# Math drawn as embedded objects can still be read exactly from the visible card.
+function Get-VisibleOverviewImage($target, $doc) {
+    if ([ScreenQuestion.HotkeyNative]::GetForegroundWindow() -ne $target.Handle) { return }
+    $dpi = [ScreenQuestion.HotkeyNative]::SetThreadDpiAwarenessContext([IntPtr]::new(-4))
+    if ($dpi -eq [IntPtr]::Zero) { return }
+    try {
+        $heading = Find-NamedControl $doc @('AI Overview')
+        $footer = Find-NamedControl $doc @('AI can make mistakes, so double-check responses','AI can make mistakes, so double-check responses.')
+        if (!$heading -or !$footer) { return }
+        $top = $heading.Current.BoundingRectangle
+        $bottom = $footer.Current.BoundingRectangle
+        $box = $heading
+        $walker = [Windows.Automation.TreeWalker]::ControlViewWalker
+        for ($level = 0; $level -lt 15; $level++) {
+            $box = $walker.GetParent($box)
+            if (!$box) { return }
+            $rect = $box.Current.BoundingRectangle
+            if ($rect.IsEmpty -or !$rect.Contains($bottom)) { continue }
+            $left = [int][Math]::Floor([Math]::Min($top.Left,$bottom.Left))
+            $y = [int][Math]::Ceiling($top.Bottom)
+            $width = [int][Math]::Floor($rect.Right) - $left
+            $height = [int][Math]::Floor($bottom.Top) - $y
+            if ($width -lt 40 -or $height -lt 12) { return }
+            $region = [Drawing.Rectangle]::new($left,$y,$width,$height)
+            $screen = [Windows.Forms.Screen]::FromHandle($target.Handle).Bounds
+            if (!$screen.Contains($region) -or !$doc.Current.BoundingRectangle.Contains([Windows.Rect]::new($left,$y,$width,$height))) { return }
+            if ([ScreenQuestion.HotkeyNative]::GetForegroundWindow() -ne $target.Handle) { return }
+            $bitmap = [Drawing.Bitmap]::new($width,$height)
+            try {
+                $g = [Drawing.Graphics]::FromImage($bitmap)
+                try { $g.CopyFromScreen($region.Location,[Drawing.Point]::Empty,$region.Size) }
+                finally { $g.Dispose() }
+                return $bitmap
+            } catch { $bitmap.Dispose(); throw }
+        }
+    } finally { [void][ScreenQuestion.HotkeyNative]::SetThreadDpiAwarenessContext($dpi) }
+}
+
+function Show-OverviewImage($image, $target) {
+    $form = [Windows.Forms.Form]::new()
+    try {
+        $form.Text = 'Google Lens - AI Overview'
+        $form.TopMost = $true
+        $form.StartPosition = 'CenterScreen'
+        $form.AutoScroll = $true
+        $area = [Windows.Forms.Screen]::FromHandle($target.Handle).WorkingArea
+        $form.ClientSize = [Drawing.Size]::new([Math]::Min($image.Width,$area.Width-80),[Math]::Min($image.Height,$area.Height-100))
+        $view = [Windows.Forms.PictureBox]::new()
+        $view.SizeMode = 'AutoSize'
+        $view.Image = $image
+        $form.Controls.Add($view)
+        [void]$form.ShowDialog()
+    } finally { $form.Dispose() }
+}
+
+# Prefer Firefox's serialization. Child accessibility names can omit math and split inline styles.
+function Copy-RenderedOverview($target, $page, [uint32]$clipboardVersion) {
+    Assert-Focus $target
+    if ([ScreenQuestion.HotkeyNative]::GetClipboardSequenceNumber() -ne $clipboardVersion) {
+        throw 'The clipboard changed after upload. The Lens result is open in Firefox.'
+    }
+    $image = [Windows.Forms.Clipboard]::GetImage()
+    if (!$image) { throw 'The captured screenshot is no longer on the clipboard.' }
+    $copiedVersion = $null
+    try {
+        $current = Get-FirefoxPage $target.Root
+        if (!$current -or $current.Url -ne $page.Url -or (Get-GoogleStage $current.Url) -ne 'Lens') {
+            throw 'The active Lens result changed before the overview could be copied.'
+        }
+        if ($current.Document.Current.IsKeyboardFocusable) { $current.Document.SetFocus() }
+        Assert-Focus $target
+        [Windows.Forms.SendKeys]::SendWait('^a')
+        Start-Sleep -Milliseconds 100
+        Assert-Focus $target
+        [Windows.Forms.SendKeys]::SendWait('^c')
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        while ($wait.Elapsed.TotalSeconds -lt 3) {
+            $version = [ScreenQuestion.HotkeyNative]::GetClipboardSequenceNumber()
+            if ($version -ne $clipboardVersion) {
+                try { $export = [Windows.Forms.Clipboard]::GetDataObject() }
+                catch [System.Runtime.InteropServices.ExternalException] { Start-Sleep -Milliseconds 80; continue }
+                if ($export -and $export.GetDataPresent([Windows.Forms.DataFormats]::UnicodeText)) {
+                    $plain = [string]$export.GetData([Windows.Forms.DataFormats]::UnicodeText)
+                    if ($plain -match '(?im)^\s*AI Overview\s*$') {
+                        $copiedVersion = [ScreenQuestion.HotkeyNative]::GetClipboardSequenceNumber()
+                        $answer = Get-OverviewBody $plain -RequireEnd
+                        if ($answer -and !$answer.Contains([char]0xfffc) -and $answer -notmatch '(?i)\bis\s*[.!](?:\s|$)|\b(?:result|value) of\s+is\b') { return $answer }
+                        throw 'Firefox copied the page, but the overview was incomplete or contained an unreadable embedded object. The result remains open.'
+                    }
+                }
+            }
+            Start-Sleep -Milliseconds 100
+        }
+        throw 'Firefox did not copy the Lens page with its AI Overview heading. Keep the result tab focused.'
+    } finally {
+        try {
+            if ($null -ne $copiedVersion -and [ScreenQuestion.HotkeyNative]::GetClipboardSequenceNumber() -eq $copiedVersion) {
+                [Windows.Forms.Clipboard]::SetImage($image)
+            }
+        } finally { $image.Dispose() }
+    }
+}
+
+function Wait-ForOverview($target, $clipboardVersion) {
     $wait = [Diagnostics.Stopwatch]::StartNew()
     $stable = [Diagnostics.Stopwatch]::StartNew()
     $last = ''
@@ -320,9 +435,22 @@ function Wait-ForOverview($target) {
             $answer = ''
             if ($stage -eq 'Lens') {
                 $sawLens = $true
-                $answer = Read-AccessibleOverview $page.Document
+                $answer = Get-OverviewProgress $page.Document
             }
-            if ($answer -and $answer -ceq $last -and $stable.Elapsed.TotalSeconds -ge 2.5) { return $answer }
+            if ($answer -and $answer -ceq $last -and $stable.Elapsed.TotalSeconds -ge 4) {
+                $card = $null
+                try {
+                    try { $card = Get-VisibleOverviewImage $target $page.Document }
+                    catch { Write-Verbose "Could not capture the visible overview: $_" }
+                    try { return Copy-RenderedOverview $target $page $clipboardVersion }
+                    catch {
+                        if (!$card -or $_.Exception.Message -notmatch '^Firefox (copied the page|did not copy the Lens page)') { throw }
+                        Write-Host 'Displaying the visible overview because the browser copy was incomplete.'
+                        Show-OverviewImage $card $target
+                        return
+                    }
+                } finally { if ($card) { $card.Dispose() } }
+            }
             if ($answer -cne $last) { $last = $answer; $stable.Restart() }
         } catch [Windows.Automation.ElementNotAvailableException] {
             $last = ''
@@ -346,7 +474,7 @@ try {
     $captureRegistered = $true
     [ScreenQuestion.HotkeyNative]::Register(2, 0x79, 'Ctrl+Alt+F10')
     $stopRegistered = $true
-    Write-Host "Ready. Ctrl+Alt+$CaptureKey copies the question. Switch to the prepared private Firefox page within 5 seconds. Ctrl+Alt+F10 stops."
+    Write-Host "Ready v$script:LensVersion. Ctrl+Alt+$CaptureKey copies the question. Switch to the prepared private Firefox page within 5 seconds. Ctrl+Alt+F10 stops."
     $stop = $false
     while (!$stop) {
         $eventId = [ScreenQuestion.HotkeyNative]::TakeHotkey()
@@ -359,8 +487,8 @@ try {
             Write-Host 'Screenshot copied. Switch to Firefox now.'
             $target = Wait-ForFirefox
             Send-CapturedImage $target $clipboardVersion
-            $answer = Wait-ForOverview $target
-            [ScreenQuestion.HotkeyNative]::ShowResult($answer,'Google Lens - AI Overview',$false)
+            $answer = Wait-ForOverview $target $clipboardVersion
+            if ($answer) { [ScreenQuestion.HotkeyNative]::ShowResult($answer,'Google Lens - AI Overview',$false) }
         } catch {
             $message = $_.Exception.Message
             Write-Warning $message
