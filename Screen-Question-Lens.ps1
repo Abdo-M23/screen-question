@@ -11,6 +11,7 @@ param(
     [ValidateSet('F2','F3','F4','F5','F6','F7','F8','F9','F11')]
     [string] $CaptureKey = 'F9',
     [string] $FirefoxPath,
+    [string] $SearchEvent,
     [ValidateRange(10,240)] [int] $ResultTimeoutSeconds = 60
 )
 
@@ -60,15 +61,6 @@ namespace ScreenQuestion {
 
         [DllImport("user32.dll")]
         public static extern bool SetForegroundWindow(IntPtr handle);
-
-        [DllImport("user32.dll")]
-        private static extern uint GetWindowThreadProcessId(IntPtr handle, out uint processId);
-
-        public static bool ForegroundBelongsTo(uint expected) {
-            uint owner;
-            GetWindowThreadProcessId(GetForegroundWindow(), out owner);
-            return expected != 0 && expected == owner;
-        }
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
@@ -227,34 +219,20 @@ function Start-PrivateSearch {
 }
 
 function Open-ImageSearch {
-    Write-Host 'Firefox Private Browsing opened. Waiting 5 seconds before using the address bar.'
-    Start-Sleep -Seconds 5
-    $browser = Get-Process -Id $browserProcessId
-    try {
-        if (![ScreenQuestion.HotkeyNative]::ForegroundBelongsTo($browserProcessId)) {
-            [void][ScreenQuestion.HotkeyNative]::SetForegroundWindow($browser.MainWindowHandle)
-            Write-Host 'Bring the new private Firefox window to the foreground if it is behind another window.'
-        }
-        $focusWait = [Diagnostics.Stopwatch]::StartNew()
-        while (![ScreenQuestion.HotkeyNative]::ForegroundBelongsTo($browserProcessId)) {
-            if ($focusWait.Elapsed.TotalSeconds -ge 20) { throw 'Firefox did not get keyboard focus. Bring its private window forward and try again.' }
-            Start-Sleep -Milliseconds 250
-        }
-        Send-FirefoxKeys '^l'
-        Start-Sleep -Milliseconds 250
-        Send-FirefoxKeys 'image search'
-        Start-Sleep -Seconds 3
-        Send-FirefoxKeys '{ENTER}'
-        Write-Host 'Submitted image search. Waiting 3 seconds for results.'
-        Start-Sleep -Seconds 3
-    } finally { $browser.Dispose() }
-}
-
-function Send-FirefoxKeys([string]$keys) {
-    if (![ScreenQuestion.HotkeyNative]::ForegroundBelongsTo($browserProcessId)) {
-        throw 'Keyboard focus moved away from the private Firefox window during the address-bar search.'
+    # Preserve the private session, including any consent choice, until the listener stops.
+    if ($sessionPath) {
+        try { $null = Invoke-Driver GET "$sessionPath/window" }
+        catch { Close-PrivateSearch }
     }
-    [Windows.Forms.SendKeys]::SendWait($keys)
+    if (!$sessionPath) {
+        Start-PrivateSearch
+        Start-Sleep -Seconds 5
+    }
+    $url = 'https://www.google.com/search?client=firefox-b-d&q=search+image'
+    if ($SearchEvent) { $url += '&sei=' + [Uri]::EscapeDataString($SearchEvent) }
+    Write-Host 'Opening the search image results page directly.'
+    $null = Invoke-Driver POST "$sessionPath/url" @{ url = $url }
+    Start-Sleep -Seconds 3
 }
 
 function Close-PrivateSearch {
@@ -290,6 +268,11 @@ function Get-PageState([string]$action, [Diagnostics.Stopwatch]$timer) {
     if ($state.manual) {
         $timer.Stop()
         try {
+            $browser = Get-Process -Id $browserProcessId -ErrorAction SilentlyContinue
+            if ($browser) {
+                try { [void][ScreenQuestion.HotkeyNative]::SetForegroundWindow($browser.MainWindowHandle) }
+                finally { $browser.Dispose() }
+            }
             Write-Host ("{0} is open. Complete it in Firefox. The search will resume automatically." -f $state.manual)
             $manualWait = [Diagnostics.Stopwatch]::StartNew()
             do {
@@ -303,64 +286,78 @@ function Get-PageState([string]$action, [Diagnostics.Stopwatch]$timer) {
     return $state
 }
 
+function Switch-ToNewSearchWindow {
+    $handles = @(Invoke-Driver GET "$sessionPath/window/handles")
+    $newHandle = $handles | Where-Object { $_ -notin $script:knownHandles } | Select-Object -Last 1
+    if ($newHandle) { $null = Invoke-Driver POST "$sessionPath/window" @{ handle = $newHandle } }
+    $script:knownHandles = $handles
+}
+
 function Send-Image {
     $locate = @'
-const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
 const info = {page};
-if (!/^https?:$/.test(location.protocol) || document.readyState === 'loading') return info;
-const imagesHome = u => u.protocol === 'https:' && googleHost(u.hostname) &&
-  (u.pathname === '/imghp' || (u.hostname.startsWith('images.') && u.pathname === '/'));
-const here = new URL(location.href);
-if (followImagesLink && !imagesHome(here) && !location.hostname.startsWith('lens.') && !window.__screenLensOpened) {
-  for (const a of document.querySelectorAll('a[href]')) {
-    if (!visible(a)) continue;
-    let dest = new URL(a.href,location.href);
-    if (googleHost(dest.hostname) && dest.pathname === '/url') {
-      try { dest = new URL(dest.searchParams.get('q') || dest.searchParams.get('url')); } catch { continue; }
-    }
-    if (imagesHome(dest)) return {...info,imagesUrl:dest.href};
-  }
+if (!onGoogle || document.readyState === 'loading') return info;
+if (!cameraOpened) {
+  const camera = [...document.querySelectorAll('[role="button"][aria-label="Search by image"],[jsname="R5mgy"][role="button"],button[aria-label="Search by image"]')]
+    .find(e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden');
+  if (!camera) return info;
+  // The saved text-results page has an unrelated hidden multiple-file input.
+  for (const input of document.querySelectorAll('input[type=file]')) input.setAttribute('data-screen-lens-existing','');
+  return {page,camera};
 }
-if (!onGoogle) return info;
-const file = [...document.querySelectorAll('input[type=file]')].find(e => !e.disabled && (!e.accept || /image|\.png/i.test(e.accept)));
-if (file) return {...info,file};
-const camera = [...document.querySelectorAll('[aria-label],[title],button,[role=button]')]
-  .find(e => visible(e) && /search by image|search with (?:google )?lens|\u0627\u0644\u0628\u062d\u062b (?:\u062d\u0633\u0628 \u0627\u0644\u0635\u0648\u0631\u0629|\u0628\u0627\u0644\u0635\u0648\u0631|\u0628\u0627\u0633\u062a\u062e\u062f\u0627\u0645 \u0635\u0648\u0631\u0629)/i.test(
-    [e.getAttribute('aria-label'),e.getAttribute('title'),e.childElementCount < 2 ? e.textContent : ''].join(' ')));
-if (camera && !window.__screenLensOpened) {
-  window.__screenLensOpened = true;
-  (camera.closest('button,[role=button]') || camera).click();
-  return {...info,opened:true};
-}
-return info;
+const input = [...document.querySelectorAll('input[type=file]')].find(e => {
+  if (e.disabled || (e.accept && !/image|\.png/i.test(e.accept))) return false;
+  const lensForm = e.closest('form[action*="lens.google."],form[action*="/searchbyimage"]');
+  return lensForm || !e.hasAttribute('data-screen-lens-existing') ||
+    (e.accept && e.closest('[role="dialog"],dialog'));
+});
+if (input) return {page,file:input};
+const frame = [...document.querySelectorAll('iframe[src]')].find(e => {
+  const u = new URL(e.src,location.href);
+  return e.getClientRects().length && u.protocol === 'https:' && googleHost(u.hostname)
+    && (u.hostname.startsWith('lens.') || /^\/(?:lens|searchbyimage)(?:\/|$)/.test(u.pathname));
+});
+return {page,frame:frame || null};
 '@
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    $openedImages = $false
+    $cameraOpened = $false
     $lastPage = ''
+    $script:knownHandles = @(Invoke-Driver GET "$sessionPath/window/handles")
     while ($watch.Elapsed.TotalSeconds -lt 45) {
-        $linkFlag = if ($openedImages) { 'false' } else { 'true' }
-        $item = Get-PageState ("const followImagesLink = $linkFlag;" + [Environment]::NewLine + $locate) $watch
+        Switch-ToNewSearchWindow
+        $flag = if ($cameraOpened) { 'true' } else { 'false' }
+        $action = "const cameraOpened = $flag;" + [Environment]::NewLine + $locate
+        $item = Get-PageState $action $watch
         $lastPage = $item.page
-        if ($item.file) {
-            $id = $item.file.'element-6066-11e4-a52e-4f735466cecf'
-            if (!$id) { throw 'Firefox could not identify the image upload control.' }
-            Write-Host 'Uploading the screenshot and waiting 3 seconds for the Lens results.'
-            $null = Invoke-Driver POST "$sessionPath/element/$id/value" @{ text = $imagePath }
-            Start-Sleep -Seconds 3
-            return
-        }
-        if ($item.opened) { $openedImages = $true; Start-Sleep -Seconds 3; continue }
-        if (!$openedImages -and ($item.imagesUrl -or ($lastPage -and $watch.Elapsed.TotalSeconds -ge 12))) {
-            $destination = if ($item.imagesUrl) { $item.imagesUrl } else { 'https://images.google.com/' }
-            $openedImages = $true
-            Write-Host 'Opening Google Images. Waiting 3 seconds for the camera or upload control.'
-            $null = Invoke-Driver POST "$sessionPath/url" @{ url = $destination }
+        if ($item.camera) {
+            $id = $item.camera.'element-6066-11e4-a52e-4f735466cecf'
+            $null = Invoke-Driver POST "$sessionPath/element/$id/click" @{}
+            $cameraOpened = $true
+            Write-Host 'Opened Search by image. Waiting for the Lens upload control.'
             Start-Sleep -Seconds 3
             continue
         }
+        $inFrame = $false
+        try {
+            if ($item.frame) {
+                $null = Invoke-Driver POST "$sessionPath/frame" @{ id = $item.frame }
+                $inFrame = $true
+                $item = Get-PageState $action $watch
+            }
+            if ($item.file) {
+                $id = $item.file.'element-6066-11e4-a52e-4f735466cecf'
+                Write-Host 'Uploading the screenshot once and waiting for the Lens results.'
+                $null = Invoke-Driver POST "$sessionPath/element/$id/value" @{ text = $imagePath }
+                Start-Sleep -Seconds 3
+                return
+            }
+        } finally {
+            if ($inFrame) { $null = Invoke-Driver POST "$sessionPath/frame" @{ id = $null } }
+        }
         Start-Sleep -Milliseconds 600
     }
-    throw "Firefox reached '$lastPage', but the Google Images upload control was unavailable. Inspect the private window for the page shown."
+    $missing = if ($cameraOpened) { 'Lens file input after opening the camera' } else { 'Search by image button' }
+    throw "Firefox reached '$lastPage'. Could not find the $missing."
 }
 
 function Read-Overview {
@@ -369,6 +366,10 @@ const visible = e => e.getClientRects().length > 0 && getComputedStyle(e).visibi
 const text = e => (e.innerText || '').trim();
 const overview = /^AI Overview$/i;
 if (!onGoogle) return null;
+const query = new URLSearchParams(location.search);
+// This text query already has an AI Overview of its own.
+if (location.pathname === '/search' && /^search image$/i.test((query.get('q') || '').trim()) &&
+    !['lns_surface','vsrid','gsessionid'].some(key => query.has(key))) return null;
 const marker = [...document.querySelectorAll('h1,h2,h3,[role=heading],span,div')]
   .find(e => e.childElementCount <= 1 && visible(e) && overview.test(text(e)));
 if (!marker) {
@@ -405,6 +406,7 @@ return null;
     $last = ''
     $since = 0
     while ($watch.Elapsed.TotalSeconds -lt $ResultTimeoutSeconds) {
+        Switch-ToNewSearchWindow
         $result = Get-PageState $extract $watch
         if ($result.answer -and $result.answer -ceq $last) {
             if ($watch.Elapsed.TotalMilliseconds - $since -ge 2500) { return $last }
@@ -452,13 +454,12 @@ try {
         if ($eventId -eq 2) { break }
         if ($eventId -ne 1) { Start-Sleep -Milliseconds 90; continue }
         try {
+            $questionWindow = [ScreenQuestion.HotkeyNative]::GetForegroundWindow()
             Save-ActiveMonitorImage
-            if ($sessionPath) { Close-PrivateSearch }
-            Start-PrivateSearch
             Open-ImageSearch
             Send-Image
             $answer = Read-Overview
-            Close-PrivateSearch
+            [void][ScreenQuestion.HotkeyNative]::SetForegroundWindow($questionWindow)
             [IO.File]::Delete($imagePath)
             [ScreenQuestion.HotkeyNative]::ShowResult($answer, 'Google Lens - AI Overview', $false)
         } catch {
